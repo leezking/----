@@ -1,0 +1,24 @@
+# Python
+.venv
+venv
+__pycache__
+*.py[cod]
+*.pyo
+.pytest_cache
+.mypy_cache
+*.egg-info
+.eggs
+
+# 本地数据与密钥（不打进镜像）
+.env
+.env.*
+*.db
+data/
+backups/
+
+# 开发与版本
+.git
+.gitignore
+*.md
+Dockerfile
+.dockerignore

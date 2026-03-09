@@ -1,0 +1,53 @@
+# ========== 环境与密钥（切勿提交） ==========
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# ========== 本地数据与运行时 ==========
+data/
+*.db
+*.sqlite
+*.sqlite3
+backups/
+
+# ========== 后端 Python ==========
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# ========== 前端 Node ==========
+node_modules/
+frontend/dist/
+.vite/
+*.local
+
+# ========== IDE / 编辑器 ==========
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ========== 系统与日志 ==========
+.DS_Store
+Thumbs.db
+*.log
+logs/
+
+# ========== 其他 ==========
+*.bak
+*.tmp
+.cache/
