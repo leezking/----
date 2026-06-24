@@ -3,12 +3,15 @@
 .env.local
 .env.*.local
 !.env.example
+!backend/.env.example
 
 # ========== 本地数据与运行时 ==========
 data/
 *.db
 *.sqlite
 *.sqlite3
+*.db-journal
+*.sqlite-journal
 backups/
 
 # ========== 后端 Python ==========
@@ -21,7 +24,10 @@ __pycache__/
 *.pyo
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.pyre/
 .coverage
+.coverage.*
 htmlcov/
 *.egg-info/
 .eggs/
@@ -32,7 +38,14 @@ build/
 node_modules/
 frontend/dist/
 .vite/
+frontend/.vite/
+coverage/
 *.local
+
+# ========== README 文档素材（需要提交） ==========
+!docs/
+!docs/images/
+!docs/images/*.png
 
 # ========== IDE / 编辑器 ==========
 .idea/
@@ -46,8 +59,13 @@ frontend/dist/
 Thumbs.db
 *.log
 logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
 
 # ========== 其他 ==========
 *.bak
+*.bak.*
 *.tmp
 .cache/
