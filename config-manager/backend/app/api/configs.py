@@ -2,18 +2,21 @@ from typing import List
 from datetime import datetime
 import hashlib
 from fastapi import APIRouter, Depends, HTTPException, Request
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 from sqlalchemy.orm import selectinload
 from app.database import get_db
 from app.models.user import User
 from app.models.service import ServiceNode
+from app.models.server import Server
 from app.models.backup import ConfigBackup, OperationLog
 from app.schemas.config import (ConfigPullRequest, ConfigPullResponse, ConfigPushRequest, ConfigPushResponse,
                                  ConfigValidateRequest, ConfigValidateResponse, ConfigDiffRequest, ConfigDiffResponse,
                                  ConfigDiffItem, ConfigBackupResponse, ConfigRestoreRequest)
 from app.core.security import get_current_user, require_can_edit
 from app.core.ssh_manager import ssh_manager
+from app.core.node_ssh import resolve_node_ssh_target, missing_credential_message
 from app.core.config_validator import config_validator
 from app.core.wechat_notify import wechat_notifier
 
@@ -23,26 +26,93 @@ router = APIRouter()
 async def pull_configs(request: Request, pull_data: ConfigPullRequest, current_user: User = Depends(require_can_edit), db: AsyncSession = Depends(get_db)):
     results = []
     for node_id in pull_data.node_ids:
-        result = await db.execute(select(ServiceNode).options(selectinload(ServiceNode.credential), selectinload(ServiceNode.service)).where(ServiceNode.id == node_id))
+        result = await db.execute(
+            select(ServiceNode)
+            .options(
+                selectinload(ServiceNode.credential),
+                selectinload(ServiceNode.service),
+                selectinload(ServiceNode.server).selectinload(Server.credential),
+            )
+            .where(ServiceNode.id == node_id)
+        )
         node = result.scalar_one_or_none()
         if not node:
+            logger.warning(
+                "[config_api] pull failed | operator={} reason=node_not_found node_id={}",
+                current_user.username,
+                node_id,
+            )
             results.append(ConfigPullResponse(node_id=node_id, node_name=None, ip_address="", config_path="", content="", success=False, error="节点不存在"))
             continue
-        if not node.credential:
-            results.append(ConfigPullResponse(node_id=node_id, node_name=node.name, ip_address=node.ip_address, config_path="", content="", success=False, error="未配置SSH凭证"))
-            continue
         config_path = node.config_path or node.service.default_config_path
+        host, port, cred = resolve_node_ssh_target(node)
         if not config_path:
-            results.append(ConfigPullResponse(node_id=node_id, node_name=node.name, ip_address=node.ip_address, config_path="", content="", success=False, error="未配置配置文件路径"))
+            logger.warning(
+                "[config_api] pull skipped | operator={} node_id={} node_name={!r} target={}:{} reason=no_config_path",
+                current_user.username,
+                node_id,
+                node.name,
+                host,
+                port,
+            )
+            results.append(
+                ConfigPullResponse(
+                    node_id=node_id,
+                    node_name=node.name,
+                    ip_address=host,
+                    config_path="",
+                    content="",
+                    success=False,
+                    error="未配置配置文件路径（节点未填路径且服务未设置默认路径）",
+                )
+            )
             continue
-        success, content, error = await ssh_manager.read_file(node.ip_address, node.ssh_port, node.credential, config_path)
+        if not cred:
+            logger.warning(
+                "[config_api] pull skipped | operator={} node_id={} node_name={!r} target={}:{} path={!r} reason=no_ssh_credential server_id={}",
+                current_user.username,
+                node_id,
+                node.name,
+                host,
+                port,
+                config_path,
+                node.server_id,
+            )
+            results.append(
+                ConfigPullResponse(
+                    node_id=node_id,
+                    node_name=node.name,
+                    ip_address=host,
+                    config_path=config_path,
+                    content="",
+                    success=False,
+                    error=missing_credential_message(node),
+                )
+            )
+            continue
+        success, content, error = await ssh_manager.read_file(host, port, cred, config_path)
+        if not success and error:
+            logger.warning(
+                "[config_api] pull read failed | operator={} node_id={} service={} node_name={!r} ssh_user={} target={}:{} path={!r} detail={}",
+                current_user.username,
+                node_id,
+                node.service.name if node.service else None,
+                node.name,
+                cred.username,
+                host,
+                port,
+                config_path,
+                error,
+            )
         if success:
             version_result = await db.execute(select(ConfigBackup.version).where(ConfigBackup.node_id == node_id).order_by(desc(ConfigBackup.version)).limit(1))
             last_version = version_result.scalar() or 0
             backup = ConfigBackup(node_id=node_id, config_path=config_path, content=content, content_hash=hashlib.md5(content.encode()).hexdigest(),
                                   version=last_version + 1, operator=current_user.username, operation="pull", remark="拉取配置")
             db.add(backup)
-        results.append(ConfigPullResponse(node_id=node_id, node_name=node.name, ip_address=node.ip_address, config_path=config_path, content=content or "", success=success, error=error))
+        if error:
+            error = f"{host}:{port} → {config_path} — {error}"
+        results.append(ConfigPullResponse(node_id=node_id, node_name=node.name, ip_address=host, config_path=config_path, content=content or "", success=success, error=error))
     db.add(OperationLog(user_id=current_user.id, username=current_user.username, action="pull_config", resource_type="config",
                         detail=f"拉取配置，节点ID: {pull_data.node_ids}", ip_address=request.client.host if request.client else None, status="success"))
     await db.commit()
@@ -50,22 +120,60 @@ async def pull_configs(request: Request, pull_data: ConfigPullRequest, current_u
 
 @router.post("/push", response_model=ConfigPushResponse)
 async def push_config(request: Request, push_data: ConfigPushRequest, current_user: User = Depends(require_can_edit), db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(ServiceNode).options(selectinload(ServiceNode.credential), selectinload(ServiceNode.service)).where(ServiceNode.id == push_data.node_id))
+    result = await db.execute(
+        select(ServiceNode)
+        .options(
+            selectinload(ServiceNode.credential),
+            selectinload(ServiceNode.service),
+            selectinload(ServiceNode.server).selectinload(Server.credential),
+        )
+        .where(ServiceNode.id == push_data.node_id)
+    )
     node = result.scalar_one_or_none()
     if not node:
+        logger.warning(
+            "[config_api] push failed | operator={} reason=node_not_found node_id={}",
+            current_user.username,
+            push_data.node_id,
+        )
         raise HTTPException(status_code=404, detail="节点不存在")
-    if not node.credential:
-        raise HTTPException(status_code=400, detail="节点未配置SSH凭证")
     config_path = node.config_path or node.service.default_config_path
     if not config_path:
+        logger.warning(
+            "[config_api] push failed | operator={} node_id={} reason=no_config_path",
+            current_user.username,
+            push_data.node_id,
+        )
         raise HTTPException(status_code=400, detail="未配置配置文件路径")
+    host, port, cred = resolve_node_ssh_target(node)
+    if not cred:
+        logger.warning(
+            "[config_api] push failed | operator={} node_id={} target={}:{} reason=no_ssh_credential server_id={}",
+            current_user.username,
+            push_data.node_id,
+            host,
+            port,
+            node.server_id,
+        )
+        raise HTTPException(status_code=400, detail=missing_credential_message(node))
     
     valid, errors, _ = config_validator.validate(push_data.content, node.service.config_type)
     if not valid:
         raise HTTPException(status_code=400, detail=f"配置格式错误: {'; '.join(errors)}")
     
-    success, old_content, _ = await ssh_manager.read_file(node.ip_address, node.ssh_port, node.credential, config_path)
+    success, old_content, read_err = await ssh_manager.read_file(host, port, cred, config_path)
     backup_id = None
+    if not success and read_err:
+        logger.info(
+            "[config_api] push pre-backup read skipped | operator={} node_id={} ssh_user={} target={}:{} path={!r} ssh_detail={}",
+            current_user.username,
+            push_data.node_id,
+            cred.username,
+            host,
+            port,
+            config_path,
+            read_err,
+        )
     if success and old_content:
         version_result = await db.execute(select(ConfigBackup.version).where(ConfigBackup.node_id == push_data.node_id).order_by(desc(ConfigBackup.version)).limit(1))
         last_version = version_result.scalar() or 0
@@ -75,24 +183,50 @@ async def push_config(request: Request, push_data: ConfigPushRequest, current_us
         await db.flush()
         backup_id = backup.id
     
-    write_ok, write_err = await ssh_manager.write_file(node.ip_address, node.ssh_port, node.credential, config_path, push_data.content, use_sudo=True)
+    write_ok, write_err = await ssh_manager.write_file(host, port, cred, config_path, push_data.content, use_sudo=True)
     if not write_ok:
-        raise HTTPException(status_code=500, detail=f"推送失败: {write_err or '写入远端文件未成功'}")
+        logger.error(
+            "[config_api] push write failed | operator={} node_id={} service={} node_name={!r} ssh_user={} target={}:{} path={!r} err={}",
+            current_user.username,
+            push_data.node_id,
+            node.service.name if node.service else None,
+            node.name,
+            cred.username,
+            host,
+            port,
+            config_path,
+            write_err,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"推送失败 [{host}:{port} {config_path}]（用户 {cred.username}）: {write_err or '写入远端文件未成功'}",
+        )
 
     # 记录该节点最后一次成功推送配置的时间
     node.last_deploy_at = datetime.utcnow()
     
     restart_ok, restart_msg = True, None
     if push_data.restart_service and push_data.restart_command:
-        ok, out, err = await ssh_manager.execute_command(node.ip_address, node.ssh_port, node.credential, push_data.restart_command, use_sudo=True)
+        ok, out, err = await ssh_manager.execute_command(host, port, cred, push_data.restart_command, use_sudo=True)
         if not ok:
             restart_ok, restart_msg = False, (err or out or "未知错误")
+            logger.warning(
+                "[config_api] push restart command failed | operator={} node_id={} target={}:{} cmd={!r} ssh_user={} stderr={!r} stdout={!r}",
+                current_user.username,
+                push_data.node_id,
+                host,
+                port,
+                push_data.restart_command,
+                cred.username,
+                (err or "")[:2000],
+                (out or "")[:2000],
+            )
     
     db.add(OperationLog(user_id=current_user.id, username=current_user.username, action="push_config", resource_type="config",
-                        resource_id=push_data.node_id, resource_name=f"{node.service.name}/{node.name or node.ip_address}",
-                        detail=f"推送配置到 {node.ip_address}:{config_path}", ip_address=request.client.host if request.client else None, status="success"))
+                        resource_id=push_data.node_id, resource_name=f"{node.service.name}/{node.name or host}",
+                        detail=f"推送配置到 {host}:{config_path}", ip_address=request.client.host if request.client else None, status="success"))
     await db.commit()
-    await wechat_notifier.send_config_change_alert(current_user.username, node.service.name, node.name or node.ip_address, node.ip_address, config_path, "push")
+    await wechat_notifier.send_config_change_alert(current_user.username, node.service.name, node.name or host, host, config_path, "push")
     return ConfigPushResponse(
         node_id=push_data.node_id,
         success=True,
@@ -109,16 +243,27 @@ async def validate_config(validate_data: ConfigValidateRequest, current_user: Us
 async def diff_configs(diff_data: ConfigDiffRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     configs = []
     for node_id in diff_data.node_ids:
-        result = await db.execute(select(ServiceNode).options(selectinload(ServiceNode.credential), selectinload(ServiceNode.service)).where(ServiceNode.id == node_id))
+        result = await db.execute(
+            select(ServiceNode)
+            .options(
+                selectinload(ServiceNode.credential),
+                selectinload(ServiceNode.service),
+                selectinload(ServiceNode.server).selectinload(Server.credential),
+            )
+            .where(ServiceNode.id == node_id)
+        )
         node = result.scalar_one_or_none()
-        if not node or not node.credential:
+        if not node:
             continue
         config_path = node.config_path or node.service.default_config_path
         if not config_path:
             continue
-        success, content, _ = await ssh_manager.read_file(node.ip_address, node.ssh_port, node.credential, config_path)
+        host, port, cred = resolve_node_ssh_target(node)
+        if not cred:
+            continue
+        success, content, _ = await ssh_manager.read_file(host, port, cred, config_path)
         if success:
-            configs.append(ConfigDiffItem(node_id=node_id, node_name=node.name, ip_address=node.ip_address, content=content))
+            configs.append(ConfigDiffItem(node_id=node_id, node_name=node.name, ip_address=host, content=content))
     return ConfigDiffResponse(configs=configs)
 
 @router.get("/backups/{node_id}", response_model=List[ConfigBackupResponse])

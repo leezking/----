@@ -6,7 +6,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 import base64
 import hashlib
 
@@ -47,8 +47,24 @@ def encrypt_data(data: str) -> str:
 
 
 def decrypt_data(encrypted_data: str) -> str:
-    """解密数据"""
-    return fernet.decrypt(encrypted_data.encode()).decode()
+    """解密数据（SSH 私钥等）。失败多为 SECRET_KEY 与入库时不一致。"""
+    if not encrypted_data or not str(encrypted_data).strip():
+        raise ValueError("待解密内容为空，请检查数据库中凭证字段是否完整")
+    try:
+        return fernet.decrypt(encrypted_data.encode()).decode()
+    except InvalidToken as e:
+        raise ValueError(
+            "无法解密 SSH 凭证：当前环境的 SECRET_KEY 与保存私钥时使用的密钥不一致，或密文已损坏。"
+            "请固定部署中的 SECRET_KEY（与当初录入凭证时相同）；若已更换过密钥，请在「SSH 凭证」中重新粘贴并保存私钥（及可选密码）。"
+        ) from e
+
+
+def is_credential_decrypt_error(exc: BaseException) -> bool:
+    """是否为可预期的凭证解密失败（便于日志降级为 warning）。"""
+    if not isinstance(exc, ValueError):
+        return False
+    s = str(exc)
+    return "无法解密 SSH 凭证" in s or "待解密内容为空" in s
 
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:

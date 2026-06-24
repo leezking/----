@@ -5,9 +5,11 @@ from sqlalchemy.orm import selectinload
 from app.database import get_db
 from app.models.user import User
 from app.models.service import ServiceNode, Service
+from app.models.server import Server
 from app.schemas.service import ServiceNodeCreate, ServiceNodeUpdate, ServiceNodeResponse, ServiceNodeWithCredential
 from app.core.security import get_current_user, require_can_edit
 from app.core.ssh_manager import ssh_manager
+from app.core.node_ssh import resolve_node_ssh_target, missing_credential_message
 
 router = APIRouter()
 
@@ -54,11 +56,19 @@ async def delete_node(node_id: int, current_user: User = Depends(require_can_edi
 
 @router.post("/{node_id}/test-connection")
 async def test_node_connection(node_id: int, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(ServiceNode).options(selectinload(ServiceNode.credential)).where(ServiceNode.id == node_id))
+    result = await db.execute(
+        select(ServiceNode)
+        .options(
+            selectinload(ServiceNode.credential),
+            selectinload(ServiceNode.server).selectinload(Server.credential),
+        )
+        .where(ServiceNode.id == node_id)
+    )
     node = result.scalar_one_or_none()
     if not node:
         raise HTTPException(status_code=404, detail="节点不存在")
-    if not node.credential:
-        raise HTTPException(status_code=400, detail="节点未配置SSH凭证")
-    success, message = await ssh_manager.test_connection(node.ip_address, node.ssh_port, node.credential)
+    host, port, cred = resolve_node_ssh_target(node)
+    if not cred:
+        raise HTTPException(status_code=400, detail=missing_credential_message(node))
+    success, message = await ssh_manager.test_connection(host, port, cred)
     return {"success": success, "message": message}

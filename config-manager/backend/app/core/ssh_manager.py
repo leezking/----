@@ -6,9 +6,18 @@ import tempfile
 import os
 import hashlib
 
-from app.core.security import decrypt_data
+from app.core.security import decrypt_data, is_credential_decrypt_error
 from app.models.credential import SSHCredential
 from app.config import settings
+
+def _trunc(s: Optional[str], max_len: int = 4000) -> str:
+    if not s:
+        return ""
+    s = s.strip()
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1] + "…"
+
 
 class SSHManager:
     async def _get_connection(self, host: str, port: int, username: str, private_key: str, passphrase: Optional[str] = None) -> asyncssh.SSHClientConnection:
@@ -40,9 +49,26 @@ class SSHManager:
             conn.close()
             return True, "连接成功"
         except Exception as e:
+            if is_credential_decrypt_error(e):
+                logger.warning(
+                    "[config_ssh] test_connection decrypt failed | host={} port={} user={} detail={}",
+                    host,
+                    port,
+                    credential.username,
+                    str(e)[:500],
+                )
+                return False, str(e)
+            logger.warning(
+                "[config_ssh] test_connection failed | host={} port={} user={} err={!r}",
+                host,
+                port,
+                credential.username,
+                str(e),
+            )
             return False, f"连接失败: {str(e)}"
 
     async def read_file(self, host: str, port: int, credential: SSHCredential, file_path: str) -> Tuple[bool, str, Optional[str]]:
+        # 与 config-manager_bak 一致：仅普通用户 cat（拉取路径需对 SSH 用户可读）
         conn = None
         try:
             private_key = decrypt_data(credential.private_key)
@@ -50,9 +76,37 @@ class SSHManager:
             conn = await self._get_connection(host, port, credential.username, private_key, passphrase)
             result = await conn.run(f'cat "{file_path}"', timeout=30)
             if result.exit_status != 0:
-                return False, None, f"读取失败: {result.stderr}"
-            return True, result.stdout, None
+                err_out = (result.stderr or result.stdout or "").strip() or f"exit {result.exit_status}"
+                logger.warning(
+                    "[config_ssh] read_file non-zero exit | host={} port={} user={} path={!r} exit={} stderr={!r} stdout={!r}",
+                    host,
+                    port,
+                    credential.username,
+                    file_path,
+                    result.exit_status,
+                    _trunc(result.stderr, 2000),
+                    _trunc(result.stdout, 2000),
+                )
+                return False, None, f"读取失败（SSH 命令非零退出）: {err_out}"
+            return True, result.stdout or "", None
         except Exception as e:
+            if is_credential_decrypt_error(e):
+                logger.warning(
+                    "[config_ssh] read_file decrypt failed | host={} port={} user={} path={!r} detail={}",
+                    host,
+                    port,
+                    credential.username,
+                    file_path,
+                    str(e)[:800],
+                )
+                return False, None, str(e)
+            logger.exception(
+                "[config_ssh] read_file exception | host={} port={} user={} path={!r}",
+                host,
+                port,
+                credential.username,
+                file_path,
+            )
             return False, None, f"读取失败: {str(e)}"
         finally:
             if conn:
@@ -101,9 +155,38 @@ class SSHManager:
                     err = (result.stderr or result.stdout or "").strip() or f"命令执行失败 (exit {result.exit_status})"
                     if "sudo" in cmd and ("password" in err.lower() or "NOPASSWD" in err or "sorry" in err.lower()):
                         err = "需要 sudo 权限但未配置免密或 sudo 密码。请在服务器上为该用户配置 sudoers NOPASSWD，或在凭证中填写 sudo 密码。原始错误: " + err
+                    # 不记录完整 cmd（可能含 sudo 密码）
+                    logger.warning(
+                        "[config_ssh] write_file step failed | host={} port={} user={} target={!r} step_index={} exit={} stderr={!r} stdout={!r}",
+                        host,
+                        port,
+                        credential.username,
+                        file_path,
+                        i,
+                        result.exit_status,
+                        _trunc(result.stderr, 2000),
+                        _trunc(result.stdout, 2000),
+                    )
                     return False, err
             return True, None
         except Exception as e:
+            if is_credential_decrypt_error(e):
+                logger.warning(
+                    "[config_ssh] write_file decrypt failed | host={} port={} user={} target={!r} detail={}",
+                    host,
+                    port,
+                    credential.username,
+                    file_path,
+                    str(e)[:800],
+                )
+                return False, str(e)
+            logger.exception(
+                "[config_ssh] write_file exception | host={} port={} user={} target={!r}",
+                host,
+                port,
+                credential.username,
+                file_path,
+            )
             return False, f"写入失败: {str(e)}"
         finally:
             if conn:
@@ -111,6 +194,7 @@ class SSHManager:
 
     async def execute_command(self, host: str, port: int, credential: SSHCredential, command: str, use_sudo: bool = False) -> Tuple[bool, str, str]:
         conn = None
+        requested = command
         try:
             private_key = decrypt_data(credential.private_key)
             passphrase = decrypt_data(credential.passphrase) if credential.passphrase else None
@@ -123,8 +207,38 @@ class SSHManager:
                     # 无密码 sudo（需要在 sudoers 中配置 NOPASSWD）
                     command = f"sudo {command}"
             result = await conn.run(command, timeout=settings.SSH_TIMEOUT)
-            return True, result.stdout, result.stderr
+            ok = result.exit_status == 0
+            if not ok:
+                logger.warning(
+                    "[config_ssh] execute_command non-zero exit | host={} port={} user={} requested_cmd={!r} use_sudo={} exit={} stderr={!r} stdout={!r}",
+                    host,
+                    port,
+                    credential.username,
+                    requested,
+                    use_sudo,
+                    result.exit_status,
+                    _trunc(result.stderr, 2000),
+                    _trunc(result.stdout, 2000),
+                )
+            return ok, result.stdout or "", result.stderr or ""
         except Exception as e:
+            if is_credential_decrypt_error(e):
+                logger.warning(
+                    "[config_ssh] execute_command decrypt failed | host={} port={} user={} detail={}",
+                    host,
+                    port,
+                    credential.username,
+                    str(e)[:800],
+                )
+                return False, "", str(e)
+            logger.exception(
+                "[config_ssh] execute_command exception | host={} port={} user={} requested_cmd={!r} use_sudo={}",
+                host,
+                port,
+                credential.username,
+                requested,
+                use_sudo,
+            )
             return False, "", str(e)
         finally:
             if conn:
