@@ -13,7 +13,12 @@
     <el-container>
       <el-header class="layout-header">
         <el-dropdown @command="handleCommand">
-          <span class="user-dropdown"><el-avatar :size="32" icon="User" /><span style="margin:0 8px">{{ userStore.user?.username }}</span><el-icon><ArrowDown /></el-icon></span>
+          <span class="user-dropdown">
+            <el-avatar :size="32" icon="User" />
+            <span class="current-user">当前用户：{{ currentUserName }}</span>
+            <el-tag v-if="userStore.user?.role" size="small" type="info">{{ roleLabel(userStore.user.role) }}</el-tag>
+            <el-icon><ArrowDown /></el-icon>
+          </span>
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item command="changePassword">修改密码</el-dropdown-item>
@@ -46,7 +51,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive } from 'vue'
+import { computed, onMounted, ref, reactive } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
@@ -58,6 +63,27 @@ const userStore = useUserStore()
 const showPasswordDialog = ref(false)
 const passwordSubmitting = ref(false)
 const passwordForm = reactive({ old_password: '', new_password: '', confirm: '' })
+
+const roleLabel = (role: string) => ({
+  readonly: '只读',
+  editor: '可修改',
+  admin: '管理员',
+  user: '可修改',
+  viewer: '只读'
+}[role] || role)
+
+const currentUserName = computed(() => userStore.user?.username || '加载中')
+
+onMounted(async () => {
+  if (userStore.token && !userStore.user) {
+    try {
+      await userStore.fetchUser()
+    } catch {
+      userStore.logout()
+      router.push('/login')
+    }
+  }
+})
 
 const handleCommand = (command: string) => {
   if (command === 'logout') {
@@ -103,6 +129,7 @@ const submitChangePassword = async () => {
 .logo { height: 60px; display: flex; align-items: center; justify-content: center; background-color: #263445; }
 .logo h1 { color: #fff; font-size: 18px; margin: 0; }
 .layout-header { background: #fff; box-shadow: 0 1px 4px rgba(0,21,41,.08); display: flex; justify-content: flex-end; align-items: center; }
-.user-dropdown { display: flex; align-items: center; cursor: pointer; }
+.user-dropdown { display: flex; align-items: center; cursor: pointer; gap: 8px; }
+.current-user { margin-left: 4px; }
 .layout-main { background-color: #f0f2f5; padding: 20px; }
 </style>

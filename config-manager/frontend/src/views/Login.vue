@@ -4,10 +4,10 @@
       <template #header><h2 style="text-align:center;margin:0;">配置文件管理系统</h2></template>
       <el-form ref="formRef" :model="form" :rules="rules" @submit.prevent="handleLogin">
         <el-form-item prop="username">
-          <el-input v-model="form.username" placeholder="用户名" prefix-icon="User" size="large" />
+          <el-input v-model="form.username" placeholder="用户名" prefix-icon="User" size="large" autocomplete="username" />
         </el-form-item>
         <el-form-item prop="password">
-          <el-input v-model="form.password" type="password" placeholder="密码" prefix-icon="Lock" size="large" show-password />
+          <el-input v-model="form.password" type="password" placeholder="密码" prefix-icon="Lock" size="large" show-password autocomplete="current-password" />
         </el-form-item>
         <el-form-item>
           <el-button type="primary" native-type="submit" :loading="loading" size="large" style="width:100%">登录</el-button>
