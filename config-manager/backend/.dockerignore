@@ -1,24 +1,18 @@
-# Python
-.venv
-venv
-__pycache__
+.venv/
+venv/
+env/
+__pycache__/
 *.py[cod]
-*.pyo
-.pytest_cache
-.mypy_cache
-*.egg-info
-.eggs
-
-# 本地数据与密钥（不打进镜像）
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.db
+*.sqlite
+*.sqlite3
+backups/
+logs/
+*.log
 .env
 .env.*
-*.db
-data/
-backups/
+!.env.example
 
-# 开发与版本
-.git
-.gitignore
-*.md
-Dockerfile
-.dockerignore

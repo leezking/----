@@ -2,8 +2,11 @@ FROM node:18-alpine AS build
 
 WORKDIR /app
 
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+
 COPY package*.json ./
-RUN npm install --legacy-peer-deps
+RUN npm config set registry "$NPM_REGISTRY" \
+    && npm install --legacy-peer-deps
 
 COPY . .
 RUN npm run build
