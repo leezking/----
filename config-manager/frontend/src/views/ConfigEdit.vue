@@ -13,7 +13,7 @@
           <el-button @click="openBackupsDialog">历史版本</el-button>
           <el-button type="primary" @click="pullConfig" :loading="pulling">拉取当前</el-button>
           <el-button @click="pullSelected" :loading="pulling" :disabled="!selectedNodeIds.length">拉取选中</el-button>
-          <el-button type="success" @click="showPushDialog=true" :disabled="!activeNodeId">推送当前</el-button>
+          <el-button type="success" @click="showPushDialog=true" :disabled="!canPushActive">推送当前</el-button>
           <el-button
             type="success"
             plain
@@ -22,6 +22,18 @@
             :disabled="!selectedNodeIds.length"
           >
             推送选中
+          </el-button>
+          <el-button type="warning" plain @click="openRestartDialog('current')" :disabled="!activeNodeId">
+            重启当前
+          </el-button>
+          <el-button
+            type="warning"
+            plain
+            @click="openRestartDialog('selected')"
+            :loading="restarting"
+            :disabled="!selectedNodeIds.length"
+          >
+            重启选中
           </el-button>
         </div>
       </div>
@@ -56,6 +68,9 @@
                 <el-tag size="small" v-if="n.status" :type="n.status==='online'?'success':'danger'">
                   {{ n.status==='online'?'在线':'离线' }}
                 </el-tag>
+                <el-tag v-if="pullErrors[n.id]" size="small" type="danger">拉取失败</el-tag>
+                <el-tag v-else-if="drafts[n.id]?.hasPulled" size="small" type="success">已拉取</el-tag>
+                <el-tag v-else size="small" type="info">未拉取</el-tag>
               </div>
 
               <div style="margin-top:6px;color:#909399;font-size:12px;display:flex;gap:10px;flex-wrap:wrap">
@@ -78,6 +93,27 @@
       </el-aside>
 
       <el-main style="padding:12px;display:flex;flex-direction:column;gap:12px;overflow:hidden">
+        <el-alert
+          v-if="activePullError"
+          :title="activePullError"
+          type="error"
+          show-icon
+          :closable="false"
+        />
+        <el-alert
+          v-else-if="activeDraft?.hasPulled && content === ''"
+          title="当前远端配置文件内容为空"
+          type="info"
+          show-icon
+          :closable="false"
+        />
+        <el-alert
+          v-else-if="!activeDraft?.hasPulled"
+          title="当前节点尚未拉取配置，请点击“拉取当前”或“拉取选中”"
+          type="warning"
+          show-icon
+          :closable="false"
+        />
         <div style="flex:1;border:1px solid #dcdfe6;border-radius:4px;overflow:hidden">
           <vue-monaco-editor v-model:value="content" :language="language" :options="editorOptions" theme="vs-dark" />
         </div>
@@ -142,13 +178,42 @@
         </div>
         <el-form :model="pushForm" label-width="100px" style="margin-top:16px">
           <el-form-item label="备注说明"><el-input v-model="pushForm.remark" placeholder="请输入本次修改说明" /></el-form-item>
-          <el-form-item label="重启服务"><el-switch v-model="pushForm.restart_service" /></el-form-item>
-          <el-form-item v-if="pushForm.restart_service" label="重启命令"><el-input v-model="pushForm.restart_command" placeholder="如: systemctl restart nginx" /></el-form-item>
         </el-form>
       </template>
       <template #footer>
         <el-button @click="showPushDialog=false">取消</el-button>
         <el-button type="primary" @click="pushConfig" :loading="pushing">确定推送</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="showRestartDialog"
+      title="重启服务"
+      width="560px"
+      :close-on-click-modal="false"
+    >
+      <el-alert
+        title="重启操作独立于配置推送，只会执行下面填写的远程命令。"
+        type="warning"
+        show-icon
+        :closable="false"
+        style="margin-bottom:16px"
+      />
+      <el-form :model="restartForm" label-width="90px">
+        <el-form-item label="目标节点">
+          <span>{{ restartTargetSummary }}</span>
+        </el-form-item>
+        <el-form-item label="重启命令" required>
+          <el-input
+            v-model="restartForm.command"
+            placeholder="如: systemctl restart nginx"
+            clearable
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="showRestartDialog=false">取消</el-button>
+        <el-button type="warning" :loading="restarting" :disabled="!restartForm.command.trim()" @click="restartNodes">确认重启</el-button>
       </template>
     </el-dialog>
   </el-card>
@@ -175,25 +240,89 @@ const content = ref('')
 const backups = ref<any[]>([])
 const pulling = ref(false), pushing = ref(false)
 const pushingSelected = ref(false)
+const restarting = ref(false)
 const showBackupsDialog = ref(false), showPreviewDialog = ref(false), showPushDialog = ref(false)
+const showRestartDialog = ref(false)
 const previewContent = ref('')
 const remoteContent = ref('')
 const pushDiffLoading = ref(false)
-const pushForm = reactive({ remark: '', restart_service: false, restart_command: '' })
+const pushForm = reactive({ remark: '' })
+const restartForm = reactive({ command: '' })
+const restartTargetMode = ref<'current' | 'selected'>('current')
 const language = computed(() => (serviceConfigType.value === 'yaml' ? 'yaml' : 'json'))
 const editorOptions = { minimap: { enabled: false }, fontSize: 14, lineNumbers: 'on' as const, scrollBeyondLastLine: false, automaticLayout: true, tabSize: 2 }
 
 type DraftState = { original: string; draft: string; hasPulled: boolean }
 const drafts = reactive<Record<number, DraftState>>({})
+const pullErrors = reactive<Record<number, string>>({})
 const isProgrammaticUpdate = ref(false)
 
 const activeNode = computed(() => {
   return serviceNodes.value.find(n => n.id === activeNodeId.value) || node.value
 })
 
+const activeDraft = computed(() => drafts[activeNodeId.value])
+const activePullError = computed(() => pullErrors[activeNodeId.value] || '')
+const canPushActive = computed(() => !!activeNodeId.value && !!activeDraft.value?.hasPulled && !activePullError.value)
+
 const activeConfigPath = computed(() => {
   return activeNode.value?.config_path || service.value?.default_config_path || ''
 })
+
+const restartTargetIds = computed(() => {
+  if (restartTargetMode.value === 'current') return activeNodeId.value ? [activeNodeId.value] : []
+  return selectedNodeIds.value.slice()
+})
+
+const restartTargetSummary = computed(() => {
+  const ids = restartTargetIds.value
+  if (!ids.length) return '未选择节点'
+  if (ids.length === 1) {
+    const n = serviceNodes.value.find(item => item.id === ids[0]) || activeNode.value
+    return n ? `${n.name || n.ip_address || '节点'}（ID ${ids[0]}）` : `节点 ${ids[0]}`
+  }
+  return `${ids.length} 台节点`
+})
+
+const escapeHtml = (value: any) => String(value ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;')
+
+const requireDangerConfirm = async (title: string, lines: string[]) => {
+  const message = [
+    '<div style="padding:10px 12px;border:1px solid #f56c6c;background:#fef0f0;color:#b42318;border-radius:4px;line-height:1.7;">',
+    '<div style="font-weight:700;font-size:15px;margin-bottom:6px;">高危操作，请务必确认</div>',
+    ...lines.map(line => `<div>${escapeHtml(line)}</div>`),
+    '<div style="margin-top:8px;font-weight:700;">继续执行前，请在下方输入“确认”。</div>',
+    '</div>'
+  ].join('')
+  try {
+    await ElMessageBox.prompt(message, title, {
+      type: 'error',
+      dangerouslyUseHTMLString: true,
+      confirmButtonText: '确认执行',
+      cancelButtonText: '取消',
+      inputPlaceholder: '请输入：确认',
+      inputPattern: /^确认$/,
+      inputErrorMessage: '必须输入“确认”才可继续',
+      closeOnClickModal: false,
+      closeOnPressEscape: false,
+      distinguishCancelAndClose: true
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+const nodeLabelById = (id: number) => {
+  const n = serviceNodes.value.find(item => item.id === id)
+  if (!n) return `节点 ${id}`
+  return `${n.name || n.ip_address || '节点'}（${n.ip_address || `ID ${id}`}）`
+}
 
 const formatDateTime = (v: any) => {
   if (!v) return '-'
@@ -205,11 +334,15 @@ const isNodeDirty = (nid: number) => {
   return !!d?.hasPulled && d.draft !== d.original
 }
 
-const loadActiveContent = () => {
-  const d = drafts[activeNodeId.value]
+const loadNodeContent = (nid: number) => {
+  const d = drafts[nid]
   isProgrammaticUpdate.value = true
   content.value = d?.draft ?? ''
   isProgrammaticUpdate.value = false
+}
+
+const loadActiveContent = () => {
+  loadNodeContent(activeNodeId.value)
 }
 
 const setActiveNode = async (nid: number) => {
@@ -218,7 +351,7 @@ const setActiveNode = async (nid: number) => {
   const d = drafts[nid]
   // 未拉取过的节点：切换后自动静默拉取，减少“点开-拉取”的来回操作
   if (!d || !d.hasPulled) {
-    await pullNodes([nid], { silent: true })
+    await pullNodes([nid], { silent: true, focusNodeId: nid })
   }
 }
 
@@ -256,8 +389,20 @@ const openBackupsDialog = async () => {
 
 const fetchServiceNodes = async () => {
   if (!node.value?.service_id) return
-  service.value = await api.get(`/services/${node.value.service_id}`)
-  serviceNodes.value = service.value?.nodes || []
+  try {
+    service.value = await api.get(`/services/${node.value.service_id}`)
+  } catch (err) {
+    service.value = null
+    serviceNodes.value = node.value ? [node.value] : []
+    selectedNodeIds.value = activeNodeId.value ? [activeNodeId.value] : []
+    ElMessage.warning(`服务节点列表加载失败，已仅显示当前节点：${formatApiError(err)}`)
+    return
+  }
+  const nodes = Array.isArray(service.value?.nodes) ? service.value.nodes.slice() : []
+  if (node.value && !nodes.some((n: any) => n.id === node.value.id)) {
+    nodes.unshift(node.value)
+  }
+  serviceNodes.value = nodes
   serviceConfigType.value = (service.value?.config_type || 'yaml').toLowerCase() === 'json' ? 'json' : 'yaml'
   const ids = serviceNodes.value.map(n => n.id)
   if (!ids.length) return
@@ -273,11 +418,15 @@ const fetchServiceNodes = async () => {
 const fetchInitialData = async () => {
   node.value = await api.get(`/nodes/${nodeIdFromRoute.value}`)
   if (node.value?.service_id) await fetchServiceNodes()
-  else serviceConfigType.value = 'yaml'
+  else {
+    serviceNodes.value = node.value ? [node.value] : []
+    serviceConfigType.value = 'yaml'
+  }
 }
 
-const pullNodes = async (nodeIds: number[], opts?: { silent?: boolean }) => {
+const pullNodes = async (nodeIds: number[], opts?: { silent?: boolean; focusNodeId?: number }) => {
   if (!nodeIds.length) return
+  const focusNodeId = opts?.focusNodeId
   pulling.value = true
   try {
     const results: any = await api.post(
@@ -291,7 +440,7 @@ const pullNodes = async (nodeIds: number[], opts?: { silent?: boolean }) => {
     let successCount = 0
     let failedCount = 0
     const failedPulls: Array<{ id: number; label: string; message: string }> = []
-    const updatedActive = results.some((r: any) => r?.success && r?.node_id === activeNodeId.value)
+    let shouldReloadNodeId: number | null = null
     for (const r of results) {
       if (r?.success) {
         successCount++
@@ -301,19 +450,30 @@ const pullNodes = async (nodeIds: number[], opts?: { silent?: boolean }) => {
           draft: r.content ?? '',
           hasPulled: true
         }
+        delete pullErrors[nid]
+        if (nid === focusNodeId || (!focusNodeId && nid === activeNodeId.value)) {
+          shouldReloadNodeId = nid
+        }
       } else {
         failedCount++
         const nid = r.node_id as number
         const label = r?.node_name || r?.ip_address ? `${r?.node_name || ''} ${r?.ip_address || ''}`.trim() : `节点 ${nid}`
+        pullErrors[nid] = r?.error || '拉取失败（未返回原因）'
         failedPulls.push({
           id: nid,
           label,
-          message: r?.error || '拉取失败（未返回原因）'
+          message: pullErrors[nid]
         })
+        if ((nid === focusNodeId || (!focusNodeId && nid === activeNodeId.value)) && !drafts[nid]?.hasPulled) {
+          shouldReloadNodeId = nid
+        }
       }
     }
 
-    if (updatedActive) loadActiveContent()
+    if (shouldReloadNodeId !== null) {
+      activeNodeId.value = shouldReloadNodeId
+      loadNodeContent(shouldReloadNodeId)
+    }
     if (!opts?.silent) {
       if (failedCount === 0) ElMessage.success(`拉取成功（${successCount}台）`)
       else {
@@ -339,7 +499,8 @@ const pullNodes = async (nodeIds: number[], opts?: { silent?: boolean }) => {
 }
 
 const pullConfig = async () => {
-  await pullNodes([activeNodeId.value], { silent: false })
+  const targetId = activeNodeId.value
+  await pullNodes([targetId], { silent: false, focusNodeId: targetId })
 }
 
 const pullSelected = async () => {
@@ -379,16 +540,32 @@ const onPushDialogOpened = async () => {
 }
 
 const pushConfig = async () => {
+  if (!activeDraft.value?.hasPulled) {
+    await ElMessageBox.alert('当前节点尚未成功拉取配置，禁止直接推送。请先点击“拉取当前”，确认编辑器内容无误后再推送。', '禁止推送', { type: 'error' })
+    return
+  }
+  if (activePullError.value) {
+    await ElMessageBox.alert(`当前节点最近一次拉取失败，禁止推送。\n${activePullError.value}`, '禁止推送', { type: 'error' })
+    return
+  }
+  const confirmed = await requireDangerConfirm('高危操作：推送线上配置', [
+    `目标节点：${nodeLabelById(activeNodeId.value)}`,
+    `配置路径：${activeConfigPath.value || '未配置'}`,
+    '该操作会覆盖远端配置文件。系统会在推送前备份，但仍可能影响线上服务。',
+    '请确认已完成内容对比、语法校验，并确认当前编辑器内容就是要发布的配置。'
+  ])
+  if (!confirmed) return
+
   pushing.value = true
   try {
     const res: any = await api.post(
       '/configs/push',
-      { node_id: activeNodeId.value, content: content.value, ...pushForm },
+      { node_id: activeNodeId.value, content: content.value, remark: pushForm.remark },
       { skipGlobalErrorMessage: true }
     )
     if (res?.success === true) {
       if (res?.error) {
-        await ElMessageBox.alert(res.error, '推送成功，但重启未生效', { type: 'warning' })
+        await ElMessageBox.alert(res.error, '推送成功，但存在提示', { type: 'warning' })
       } else {
         ElMessage.success('推送成功')
       }
@@ -418,17 +595,28 @@ const pushSelected = async () => {
   const ids = selectedNodeIds.value.slice()
   if (!ids.length) return
 
-  await ElMessageBox.confirm(
-    `确定推送到选中的 ${ids.length} 台服务器实例？（将按各自草稿内容逐台推送）`,
-    '确认批量推送',
-    { type: 'warning', confirmButtonText: '开始推送', cancelButtonText: '取消' }
-  )
-
-  // 对没拉取过的节点先静默拉取一次（只针对“从未拉取”的节点，不覆盖已有草稿）
-  const needPull = ids.filter(id => !drafts[id]?.hasPulled)
-  if (needPull.length) {
-    await pullNodes(needPull, { silent: true })
+  const notPulled = ids.filter(id => !drafts[id]?.hasPulled)
+  const failedPull = ids.filter(id => pullErrors[id])
+  if (notPulled.length || failedPull.length) {
+    const details = [
+      ...notPulled.map(id => `- ${nodeLabelById(id)}：尚未拉取`),
+      ...failedPull.map(id => `- ${nodeLabelById(id)}：${pullErrors[id]}`)
+    ].slice(0, 10).join('\n')
+    await ElMessageBox.alert(
+      `选中节点中存在未成功拉取的配置，禁止批量推送。\n请先拉取并确认内容后再推送。\n\n${details}`,
+      '禁止批量推送',
+      { type: 'error' }
+    )
+    return
   }
+
+  const confirmed = await requireDangerConfirm('高危操作：批量推送线上配置', [
+    `目标节点：${ids.length} 台`,
+    `节点列表：${ids.map(id => nodeLabelById(id)).join('、')}`,
+    '该操作会逐台覆盖远端配置文件。系统会在推送前备份，但仍可能影响线上服务。',
+    '请确认每台节点都已拉取成功，并确认各自草稿内容无误。'
+  ])
+  if (!confirmed) return
 
   pushingSelected.value = true
   let ok = 0
@@ -445,7 +633,7 @@ const pushSelected = async () => {
       try {
         const res: any = await api.post(
           '/configs/push',
-          { node_id: id, content: payloadContent, ...pushForm },
+          { node_id: id, content: payloadContent, remark: pushForm.remark },
           { skipGlobalErrorMessage: true }
         )
         if (res?.success === true) {
@@ -489,14 +677,83 @@ const pushSelected = async () => {
   }
 }
 
+const openRestartDialog = (mode: 'current' | 'selected') => {
+  restartTargetMode.value = mode
+  showRestartDialog.value = true
+}
+
+const restartNodes = async () => {
+  const ids = restartTargetIds.value
+  const command = restartForm.command.trim()
+  if (!ids.length) {
+    ElMessage.warning('请选择需要重启的节点')
+    return
+  }
+  if (!command) {
+    ElMessage.warning('请填写重启命令')
+    return
+  }
+
+  const confirmed = await requireDangerConfirm('高危操作：重启线上服务', [
+    `目标节点：${restartTargetSummary.value}`,
+    `重启命令：${command}`,
+    '该操作会在远端服务器执行命令，可能导致服务短暂不可用或重启失败。',
+    '请确认命令无误，并确认当前时间窗口允许执行重启。'
+  ])
+  if (!confirmed) return
+
+  restarting.value = true
+  try {
+    const results: any = await api.post(
+      '/configs/restart',
+      { node_ids: ids, command },
+      { skipGlobalErrorMessage: true }
+    )
+    if (!Array.isArray(results)) {
+      throw new Error('重启接口返回数据格式异常（非数组）')
+    }
+
+    const successCount = results.filter((r: any) => r?.success).length
+    const failed = results.filter((r: any) => !r?.success)
+    if (!failed.length) {
+      ElMessage.success(`重启命令已执行成功（${successCount}台）`)
+      showRestartDialog.value = false
+      return
+    }
+
+    ElMessage.warning(`重启完成：成功${successCount}台，失败${failed.length}台`)
+    const preview = failed
+      .slice(0, 5)
+      .map((f: any) => `- ${f.node_name || f.ip_address || `节点 ${f.node_id}`}: ${f.error || '执行失败'}`)
+      .join('\n')
+    await ElMessageBox.alert(
+      `失败明细（前5条）：\n${preview}${failed.length > 5 ? `\n... 还有 ${failed.length - 5} 条` : ''}`,
+      '部分重启失败',
+      { type: 'warning' }
+    )
+  } catch (err) {
+    await ElMessageBox.alert(formatApiError(err), '重启失败', { type: 'error' })
+  } finally {
+    restarting.value = false
+  }
+}
+
 const restoreBackup = async (backup: any) => {
-  await ElMessageBox.confirm(`确定恢复到版本 ${backup.version}?`, '确认')
+  const confirmed = await requireDangerConfirm('高危操作：恢复线上配置', [
+    `目标节点：${nodeLabelById(backup.node_id)}`,
+    `恢复版本：${backup.version}`,
+    `配置路径：${backup.config_path || activeConfigPath.value || '未配置'}`,
+    '该操作会把远端配置覆盖为历史版本，可能影响线上服务。',
+    '请确认选择的历史版本正确，并确认恢复后是否需要单独执行重启。'
+  ])
+  if (!confirmed) return
   try {
     await api.post('/configs/restore', { backup_id: backup.id }, { skipGlobalErrorMessage: true })
     ElMessage.success('恢复成功')
     showBackupsDialog.value = false
     // 恢复完成后静默拉取当前节点，避免弹重复的“拉取成功”
-    await pullNodes([activeNodeId.value], { silent: true })
+    const targetId = activeNodeId.value
+    await pullNodes([targetId], { silent: true, focusNodeId: targetId })
   } catch (err) {
     await ElMessageBox.alert(formatApiError(err), '恢复失败', { type: 'error' })
   }
@@ -504,7 +761,8 @@ const restoreBackup = async (backup: any) => {
 
 onMounted(async () => {
   await fetchInitialData()
-  await pullNodes([activeNodeId.value], { silent: true })
+  const targetId = activeNodeId.value
+  await pullNodes([targetId], { silent: true, focusNodeId: targetId })
   loadActiveContent()
 })
 </script>

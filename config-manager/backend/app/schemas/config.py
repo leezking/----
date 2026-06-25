@@ -18,13 +18,23 @@ class ConfigPushRequest(BaseModel):
     node_id: int
     content: str
     remark: Optional[str] = None
-    restart_service: bool = False
-    restart_command: Optional[str] = None
 
 class ConfigPushResponse(BaseModel):
     node_id: int
     success: bool
     backup_id: Optional[int] = None
+    error: Optional[str] = None
+
+class ConfigRestartRequest(BaseModel):
+    node_ids: List[int] = Field(..., min_length=1)
+    command: str = Field(..., min_length=1, max_length=500)
+
+class ConfigRestartResponse(BaseModel):
+    node_id: int
+    node_name: Optional[str] = None
+    ip_address: str = ""
+    success: bool
+    output: Optional[str] = None
     error: Optional[str] = None
 
 class ConfigValidateRequest(BaseModel):

@@ -12,6 +12,7 @@ from app.models.service import ServiceNode
 from app.models.server import Server
 from app.models.backup import ConfigBackup, OperationLog
 from app.schemas.config import (ConfigPullRequest, ConfigPullResponse, ConfigPushRequest, ConfigPushResponse,
+                                 ConfigRestartRequest, ConfigRestartResponse,
                                  ConfigValidateRequest, ConfigValidateResponse, ConfigDiffRequest, ConfigDiffResponse,
                                  ConfigDiffItem, ConfigBackupResponse, ConfigRestoreRequest)
 from app.core.security import get_current_user, require_can_edit
@@ -205,23 +206,6 @@ async def push_config(request: Request, push_data: ConfigPushRequest, current_us
     # 记录该节点最后一次成功推送配置的时间
     node.last_deploy_at = datetime.utcnow()
     
-    restart_ok, restart_msg = True, None
-    if push_data.restart_service and push_data.restart_command:
-        ok, out, err = await ssh_manager.execute_command(host, port, cred, push_data.restart_command, use_sudo=True)
-        if not ok:
-            restart_ok, restart_msg = False, (err or out or "未知错误")
-            logger.warning(
-                "[config_api] push restart command failed | operator={} node_id={} target={}:{} cmd={!r} ssh_user={} stderr={!r} stdout={!r}",
-                current_user.username,
-                push_data.node_id,
-                host,
-                port,
-                push_data.restart_command,
-                cred.username,
-                (err or "")[:2000],
-                (out or "")[:2000],
-            )
-    
     db.add(OperationLog(user_id=current_user.id, username=current_user.username, action="push_config", resource_type="config",
                         resource_id=push_data.node_id, resource_name=f"{node.service.name}/{node.name or host}",
                         detail=f"推送配置到 {host}:{config_path}", ip_address=request.client.host if request.client else None, status="success"))
@@ -231,8 +215,88 @@ async def push_config(request: Request, push_data: ConfigPushRequest, current_us
         node_id=push_data.node_id,
         success=True,
         backup_id=backup_id,
-        error=(f"配置已写入，但重启命令执行失败: {restart_msg}" if (push_data.restart_service and push_data.restart_command and not restart_ok) else None),
+        error=None,
     )
+
+@router.post("/restart", response_model=List[ConfigRestartResponse])
+async def restart_nodes(request: Request, restart_data: ConfigRestartRequest, current_user: User = Depends(require_can_edit), db: AsyncSession = Depends(get_db)):
+    command = restart_data.command.strip()
+    if not command:
+        raise HTTPException(status_code=400, detail="请填写重启命令")
+
+    results: list[ConfigRestartResponse] = []
+    for node_id in restart_data.node_ids:
+        result = await db.execute(
+            select(ServiceNode)
+            .options(
+                selectinload(ServiceNode.credential),
+                selectinload(ServiceNode.service),
+                selectinload(ServiceNode.server).selectinload(Server.credential),
+            )
+            .where(ServiceNode.id == node_id)
+        )
+        node = result.scalar_one_or_none()
+        if not node:
+            results.append(ConfigRestartResponse(node_id=node_id, success=False, error="节点不存在"))
+            continue
+
+        host, port, cred = resolve_node_ssh_target(node)
+        if not cred:
+            results.append(
+                ConfigRestartResponse(
+                    node_id=node_id,
+                    node_name=node.name,
+                    ip_address=host,
+                    success=False,
+                    error=missing_credential_message(node),
+                )
+            )
+            continue
+
+        ok, out, err = await ssh_manager.execute_command(host, port, cred, command, use_sudo=True)
+        if not ok:
+            logger.warning(
+                "[config_api] restart command failed | operator={} node_id={} service={} node_name={!r} target={}:{} cmd={!r} ssh_user={} stderr={!r} stdout={!r}",
+                current_user.username,
+                node_id,
+                node.service.name if node.service else None,
+                node.name,
+                host,
+                port,
+                command,
+                cred.username,
+                (err or "")[:2000],
+                (out or "")[:2000],
+            )
+
+        results.append(
+            ConfigRestartResponse(
+                node_id=node_id,
+                node_name=node.name,
+                ip_address=host,
+                success=ok,
+                output=(out or None),
+                error=(err or None) if not ok else None,
+            )
+        )
+
+        db.add(
+            OperationLog(
+                user_id=current_user.id,
+                username=current_user.username,
+                action="restart_service",
+                resource_type="node",
+                resource_id=node_id,
+                resource_name=f"{node.service.name if node.service else ''}/{node.name or host}",
+                detail=f"执行重启命令: {command}",
+                ip_address=request.client.host if request.client else None,
+                status="success" if ok else "failed",
+                error_message=(err or None) if not ok else None,
+            )
+        )
+
+    await db.commit()
+    return results
 
 @router.post("/validate", response_model=ConfigValidateResponse)
 async def validate_config(validate_data: ConfigValidateRequest, current_user: User = Depends(get_current_user)):
